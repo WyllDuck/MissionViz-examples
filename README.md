@@ -3,7 +3,7 @@
 Demo recording generation for [MissionViz](https://github.com/WyllDuck/MissionViz).
 This repository owns the invented multipart launch scenario and its `make_bag.py`
 entry point. The generated recording is a ROS1 `.bag` compatible with MissionViz
-schema `1.0-bag`.
+schema `2.0-bag` (legacy `1.0-bag` topics are retained as compatibility views).
 
 ## Scope
 
@@ -11,7 +11,34 @@ This is the **demo-script split**: `make_bag.py` and `write_demo_bag.py` live he
 while the MissionViz app retains the core `missionviz_msgs` schema, reader, and
 writer package. Consequently, the generator requires that core package from a
 MissionViz checkout; it is not a standalone reimplementation of the message
-library.
+library. Generation requires an app core whose `missionviz_msgs` package includes
+`EphemerisSample`, `RelativeState`, and their `append_series` adapters; an older
+core will reject the new topic kinds.
+
+## Schema 2.0 trajectory and TF data
+
+The demo has 10 parts, 63 topics, 13 events, and a 6,000 s duration. It adds 15
+topics without removing the original NavSatFix/QuaternionStamped/scalar/text
+series:
+
+| New topic | Parts | Meaning |
+|---|---|---|
+| `/mviz/<part>/ephemeris` | 9 positioned parts (not `electronics_bay`) | `missionviz_msgs/EphemerisSample`: absolute ECEF position in metres, with numerical-gradient velocity/acceleration, `frame=1`, `time_system=0`, `center_body="EARTH"`, `frame_id="ecef"`, and `object_id=<part>` |
+| `/mviz/<part>/relative_state` | `electronics_bay`, `booster`, `fairing_a`, `fairing_b`, `kick_stage`, `satellite` | `missionviz_msgs/RelativeState`: local position/velocity and `[w,x,y,z]` orientation in the reference body frame, with `reference_id="vehicle"`, `target_id=<part>`, and `frame_type=1` (`FRAME_BODY`) |
+
+Relative transforms are computed from the new absolute trajectories:
+`q_relative = conjugate(q_parent) * q_child` and
+`p_relative = R(conjugate(q_parent)) * (p_child - p_parent)`. Small parent-body
+offsets make the attached links visible; they remain through each separation
+event and fade over the following 5 s. The existing `frame_edges_killed`
+events hide links at T+152/200/520 while the relative measurements remain valid
+for pose reconstruction. `electronics_bay` is intentionally TF-only, with a
+fixed `[0,0,6]` m local offset and no absolute ephemeris. The satellite is
+onboard from T+0; its new topics cover the full recording while its legacy
+position/TF topics retain their original T+520..end lifetimes.
+
+See the app's `docs/schema-v2-bag.md` and `docs/wiki/trajectory.md` for exact
+message fields, units, quaternion order, wire encoding, and producer examples.
 
 ## Run as the app's `examples/` submodule
 

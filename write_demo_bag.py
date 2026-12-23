@@ -25,6 +25,38 @@ pitches over during ascent, the booster flips retrograde and tumbles, the
 fairings tumble, the satellite spins after SECO), scalars are std_msgs/Float64,
 text/consts std_msgs/String. Catalog latched on /mviz/meta, one
 missionviz_msgs/Event per event on /mviz/events. Launch site 0 N, 52.78 W.
+
+Schema 2.0-bag (additive; every legacy topic above is kept unchanged as a
+compatibility view):
+  - /mviz/<part>/ephemeris — missionviz_msgs/EphemerisSample on earth, vehicle,
+    booster, fairing_a, fairing_b, kick_stage, satellite, boat, control_center
+    (NOT electronics_bay, which stays TF-only). Absolute ECEF position with
+    velocity/acceleration from numpy gradient on the sample time grid;
+    frame=1 (FRAME_ECEF), time_system=0 (TIME_UTC), center_body="EARTH",
+    frame_id="ecef", object_id=<part id>. Scalar metadata is broadcast by
+    append_series.
+  - /mviz/<part>/relative_state — missionviz_msgs/RelativeState on
+    electronics_bay, booster, fairing_a, fairing_b, kick_stage, satellite.
+    Position/velocity/orientation in the parent (vehicle) body frame,
+    frame_type=1 (FRAME_BODY), reference_id="vehicle", target_id=<part id>,
+    frame_id="vehicle_body". Computed from the NEW absolute trajectories:
+    q_rel = conj(q_parent_ecef) * q_child_ecef and
+    p_rel = rotate(conj(q_parent_ecef), p_child_ecef - p_parent_ecef), with
+    legacy body-in-ENU quaternions converted via q_ecef = q_enu(lat,lon) *
+    q_legacy_tf. Positioned children carry small body-frame offsets that are
+    held through their frame_edges_killed time and fade linearly to zero over
+    5 s, so the new absolute trajectories join the legacy independent ones
+    smoothly and the relative series stay valid after link kill.
+    electronics_bay has no absolute ephemeris: fixed [0,0,6] m offset in the
+    vehicle body with identity relative orientation over 0..T.
+  - The satellite part is born at 0 (payload physically onboard before SECO);
+    its legacy topics keep their 520..T lifetimes while the new ephemeris and
+    relative_state cover 0..T (vehicle trajectory + offset before 520 s).
+
+Generation requires a MissionViz app core whose missionviz_msgs provides
+EphemerisSample/RelativeState and append_series support for them (schema
+2.0-bag); with an older core the new topic kinds are unknown and writing
+fails. Set MVIZ_BAG_OUT to write somewhere other than the app's recording.
 """
 
 import json
@@ -42,6 +74,8 @@ T = 6000.0        # s, recording duration (ascent ~520 s + ~1.1 orbits after SEC
 LAT0, LON0 = 0.0, -52.78
 M_PER_DEG = 111_320.0
 EPOCH = "2026-01-01T00:00:00Z"
+MU = 3.986004418e14   # m^3/s^2, Earth gravitational parameter (two-body orbit)
+E2 = 6.69437999014e-3  # WGS84 first eccentricity squared
 
 _DEFAULT_OUT = Path(__file__).resolve().parent.parent / "data" / "recordings" / "invented-ascent-multipart.bag"
 OUT = Path(os.environ.get("MVIZ_BAG_OUT", str(_DEFAULT_OUT)))
@@ -66,11 +100,62 @@ def rnd(arr):
     return [round(float(x), 3) for x in arr]
 
 
+def rnd6(arr):
+    """Array-aware rounding to ~6 decimals, preserving shape.
+
+    Unlike the legacy scalar rnd() (3 decimals, 1-D only), this keeps full
+    numeric precision on NxM series (ECEF metres, quaternions, ...).
+    """
+    return np.round(np.asarray(arr, dtype=float), 6).tolist()
+
+
 def trim(t, *arrs, t_start, t_end):
     """Keep only samples inside the topic lifetime [t_start, t_end]."""
     t = np.asarray(t)
     m = (t >= t_start - 1e-9) & (t <= t_end + 1e-9)
     return t[m], *[np.asarray(a)[m] for a in arrs]
+
+
+# ---------------- geodesy (WGS84); shared by legacy and schema-v2 topics ----
+def lla_to_ecef(lat_deg, lon_deg, alt):
+    la, lo = np.radians(lat_deg), np.radians(lon_deg)
+    N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
+    return np.array([(N + alt) * np.cos(la) * np.cos(lo), (N + alt) * np.cos(la) * np.sin(lo), (N * (1 - E2) + alt) * np.sin(la)])
+
+
+def ecef_to_lla(p):
+    x, y, z = p
+    lo = np.arctan2(y, x)
+    pxy = np.hypot(x, y)
+    la = np.arctan2(z, pxy * (1 - E2))
+    for _ in range(6):
+        N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
+        la = np.arctan2(z + E2 * N * np.sin(la), pxy)
+    N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
+    return np.degrees(la), np.degrees(lo), pxy / np.cos(la) - N
+
+
+def ecef_to_lla_vec(P):
+    """Vectorized ecef_to_lla: ECEF (...,3) m -> (lat_deg, lon_deg, alt_m)."""
+    P = np.asarray(P, dtype=float)
+    x, y, z = P[..., 0], P[..., 1], P[..., 2]
+    lo = np.arctan2(y, x)
+    pxy = np.hypot(x, y)
+    la = np.arctan2(z, pxy * (1 - E2))
+    for _ in range(6):
+        N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
+        la = np.arctan2(z + E2 * N * np.sin(la), pxy)
+    N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
+    return np.degrees(la), np.degrees(lo), pxy / np.cos(la) - N
+
+
+def enu_to_ecef(lat_deg, lon_deg, ve, vn, vu):
+    la, lo = np.radians(lat_deg), np.radians(lon_deg)
+    return np.array([
+        -np.sin(lo) * ve - np.sin(la) * np.cos(lo) * vn + np.cos(la) * np.cos(lo) * vu,
+        np.cos(lo) * ve - np.sin(la) * np.sin(lo) * vn + np.cos(la) * np.sin(lo) * vu,
+        np.cos(la) * vn + np.sin(la) * vu,
+    ])
 
 
 def pos_topic(t, lat, lon, alt, t_start, t_end):
@@ -142,6 +227,97 @@ def qaxis(axis, angle):
 IDENT = [1.0, 0.0, 0.0, 0.0]
 
 
+# ---------------- vectorized quaternion math (w,x,y,z) for schema-v2 series --
+def qmul_vec(a, b):
+    """Hamilton product of quaternion arrays (...,4); same formula as qmul()."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    w1, x1, y1, z1 = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
+    w2, x2, y2, z2 = b[..., 0], b[..., 1], b[..., 2], b[..., 3]
+    return np.stack((
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ), axis=-1)
+
+
+def qconj_vec(q):
+    """Conjugate of quaternion array (...,4)."""
+    out = np.array(np.asarray(q, dtype=float), copy=True)
+    out[..., 1:] *= -1.0
+    return out
+
+
+def qnormalize_vec(q):
+    """Unit-normalize quaternion array (...,4) along the last axis."""
+    q = np.asarray(q, dtype=float)
+    n = np.linalg.norm(q, axis=-1, keepdims=True)
+    return q / np.maximum(n, 1e-12)
+
+
+def qrotate_vec(q, v):
+    """Rotate vectors v (...,3) by quaternions q (...,4): q * [0,v] * conj(q)."""
+    q = np.asarray(q, dtype=float)
+    v = np.broadcast_to(np.asarray(v, dtype=float), q.shape[:-1] + (3,))
+    qv = np.concatenate((np.zeros(q.shape[:-1] + (1,)), v), axis=-1)
+    return qmul_vec(qmul_vec(q, qv), qconj_vec(q))[..., 1:]
+
+
+def enu_rotation_matrix(lat_deg, lon_deg):
+    """ENU->ECEF rotation matrix (...,3,3); columns are east/north/up in ECEF.
+
+    Matches enu_to_ecef(): R @ [ve,vn,vu] gives the ECEF vector.
+    """
+    la = np.radians(np.asarray(lat_deg, dtype=float))
+    lo = np.radians(np.asarray(lon_deg, dtype=float))
+    east = np.stack((-np.sin(lo), np.cos(lo), np.zeros_like(lo)), axis=-1)
+    north = np.stack((-np.sin(la) * np.cos(lo), -np.sin(la) * np.sin(lo), np.cos(la)), axis=-1)
+    up = np.stack((np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)), axis=-1)
+    return np.stack((east, north, up), axis=-1)
+
+
+def rotmat_to_quat(R):
+    """Convert one 3x3 rotation matrix to a unit quaternion [w,x,y,z]."""
+    R = np.asarray(R, dtype=float)
+    tr = R[0, 0] + R[1, 1] + R[2, 2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        q = np.array([0.25 * s, (R[2, 1] - R[1, 2]) / s,
+                      (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s])
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+        q = np.array([(R[2, 1] - R[1, 2]) / s, 0.25 * s,
+                      (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s])
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+        q = np.array([(R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s,
+                      0.25 * s, (R[1, 2] + R[2, 1]) / s])
+    else:
+        s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+        q = np.array([(R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s,
+                      (R[1, 2] + R[2, 1]) / s, 0.25 * s])
+    return q / np.linalg.norm(q)
+
+
+def rotmat_to_quat_vec(R):
+    """Vectorized rotmat_to_quat: (...,3,3) -> (...,4) [w,x,y,z]."""
+    R = np.asarray(R, dtype=float)
+    flat = R.reshape(-1, 3, 3)
+    q = np.empty((flat.shape[0], 4))
+    for i in range(flat.shape[0]):
+        q[i] = rotmat_to_quat(flat[i])
+    return q.reshape(R.shape[:-2] + (4,))
+
+
+def enu_to_ecef_quat(lat_deg, lon_deg):
+    """Quaternion (...,4) [w,x,y,z] of the ENU->ECEF rotation at (lat, lon).
+
+    Built from the east/north/up columns of the ENU->ECEF rotation matrix.
+    """
+    return rotmat_to_quat_vec(enu_rotation_matrix(lat_deg, lon_deg))
+
+
 def attitude_arrays(t):
     """Per-sample body quaternions (w,x,y,z) in the ENU frame, per part role.
 
@@ -208,6 +384,97 @@ def tf_topic(t_start, t_end, qarr=None, t=None):
     }
 
 
+# ---------------- schema-v2 topic builders (additive; legacy untouched) ------
+EPHEMERIS_PROPAGATOR = "MissionViz demo / numerical gradient"
+
+
+def fade_weight(tg, t_kill, fade_s=5.0):
+    """Offset weight: 1 through the kill time, linear fade to 0 over fade_s."""
+    tg = np.asarray(tg, dtype=float)
+    w = np.ones_like(tg)
+    m = tg > t_kill
+    w[m] = np.clip((t_kill + fade_s - tg[m]) / fade_s, 0.0, 1.0)
+    return w
+
+
+def gradient_or_zeros(arr, tg):
+    """numpy gradient along the sample time grid; zeros for single samples."""
+    arr = np.asarray(arr, dtype=float)
+    if len(tg) < 2:
+        return np.zeros_like(arr)
+    return np.gradient(arr, np.asarray(tg, dtype=float), axis=0)
+
+
+def ephemeris_topic(part_id, tg, pos_ecef, t_start, t_end, max_points=4000):
+    """Absolute ephemeris topic (missionviz_msgs/EphemerisSample).
+
+    position is Nx3 ECEF m; velocity/acceleration (Nx3) come from numpy
+    gradient on the sample time grid (zeros for single-sample topics). Scalar
+    metadata — frame=1 (FRAME_ECEF), time_system=0 (TIME_UTC), center_body,
+    propagator, object_id, frame_id — is broadcast by append_series.
+    max_points bounds browser LOD only; the bag keeps every sample.
+    """
+    tg = np.asarray(tg, dtype=float)
+    pos = np.asarray(pos_ecef, dtype=float).reshape(len(tg), 3)
+    vel = gradient_or_zeros(pos, tg)
+    acc = gradient_or_zeros(vel, tg)
+    return {
+        "name": "ephemeris", "type": "ephemeris",
+        "units": ["m", "m/s", "m/s^2"], "frame": "ECEF",
+        "t_start": float(t_start), "t_end": float(t_end),
+        "max_points": int(max_points),
+        "series": {
+            "t": rnd6(tg),
+            "position": rnd6(pos),
+            "velocity": rnd6(vel),
+            "acceleration": rnd6(acc),
+            "frame": 1,                # FRAME_ECEF
+            "time_system": 0,          # TIME_UTC
+            "center_body": "EARTH",
+            "propagator": EPHEMERIS_PROPAGATOR,
+            "object_id": part_id,
+            "frame_id": "ecef",
+        },
+    }
+
+
+def relative_state_topic(target_id, reference_id, tg, pos_rel, vel_rel, q_rel,
+                         t_start, t_end, max_points=4000):
+    """Body-frame relative state topic (missionviz_msgs/RelativeState).
+
+    position/velocity are Nx3 in the reference (parent) body frame, orientation
+    is Nx4 [w,x,y,z] of the target relative to the parent body:
+    q_child = q_parent * q_rel, p_child = p_parent + R(q_parent) * p_rel.
+    angular_velocity and covariance are optional and emitted as zeros.
+    Scalar metadata (frame_type=1 FRAME_BODY, reference_id, target_id,
+    frame_id=<parent>_body) is broadcast by append_series.
+    """
+    tg = np.asarray(tg, dtype=float)
+    n = len(tg)
+    pos_rel = np.asarray(pos_rel, dtype=float).reshape(n, 3)
+    vel_rel = np.asarray(vel_rel, dtype=float).reshape(n, 3)
+    q_rel = qnormalize_vec(np.asarray(q_rel, dtype=float).reshape(n, 4))
+    frame_id = f"{reference_id}_body"
+    return {
+        "name": "relative_state", "type": "relative_state",
+        "units": ["m", "m/s", "1"], "frame": frame_id,
+        "t_start": float(t_start), "t_end": float(t_end),
+        "max_points": int(max_points),
+        "series": {
+            "t": rnd6(tg),
+            "position": rnd6(pos_rel),
+            "velocity": rnd6(vel_rel),
+            "orientation": rnd6(q_rel),
+            "angular_velocity": rnd6(np.zeros((n, 3))),
+            "covariance": rnd6(np.zeros((n, 36))),
+            "frame_type": 1,           # FRAME_BODY
+            "reference_id": reference_id,
+            "target_id": target_id,
+            "frame_id": frame_id,
+        },
+    }
+
+
 def build_demo_recording() -> dict:
     t = np.arange(0.0, T + DT, DT)
     alt = np.interp(t, [k[0] for k in KF], [k[1] for k in KF])
@@ -220,32 +487,6 @@ def build_demo_recording() -> dict:
     # The recording runs to T+6000 s (~1.1 orbits) so the satellite orbit and the
     # kick stage drift are actually visible.
     T_SEP = 520.0
-    MU = 3.986004418e14
-    E2 = 6.69437999014e-3
-
-    def lla_to_ecef(lat_deg, lon_deg, alt):
-        la, lo = np.radians(lat_deg), np.radians(lon_deg)
-        N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
-        return np.array([(N + alt) * np.cos(la) * np.cos(lo), (N + alt) * np.cos(la) * np.sin(lo), (N * (1 - E2) + alt) * np.sin(la)])
-
-    def ecef_to_lla(p):
-        x, y, z = p
-        lo = np.arctan2(y, x)
-        pxy = np.hypot(x, y)
-        la = np.arctan2(z, pxy * (1 - E2))
-        for _ in range(6):
-            N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
-            la = np.arctan2(z + E2 * N * np.sin(la), pxy)
-        N = 6378137.0 / np.sqrt(1 - E2 * np.sin(la) ** 2)
-        return np.degrees(la), np.degrees(lo), pxy / np.cos(la) - N
-
-    def enu_to_ecef(lat_deg, lon_deg, ve, vn, vu):
-        la, lo = np.radians(lat_deg), np.radians(lon_deg)
-        return np.array([
-            -np.sin(lo) * ve - np.sin(la) * np.cos(lo) * vn + np.cos(la) * np.cos(lo) * vu,
-            np.cos(lo) * ve - np.sin(la) * np.sin(lo) * vn + np.cos(la) * np.sin(lo) * vu,
-            np.cos(la) * vn + np.sin(la) * vu,
-        ])
 
     def propagate(r0, v0, ts):
         rs = np.zeros((len(ts), 3))
@@ -361,6 +602,153 @@ def build_demo_recording() -> dict:
 
     # ---- attitudes (real TF quaternions) ----
     att = attitude_arrays(t)
+
+    # ---- schema v2: absolute ECEF ephemeris + body-relative state topics ----
+    # Additive on top of the legacy topics (which stay byte-identical
+    # compatibility views). Everything below is computed from the SAME legacy
+    # trajectories converted to ECEF with lla_to_ecef, plus small parent-body
+    # offsets that are held through each link's frame_edges_killed time and
+    # fade linearly to zero over 5 s, so the new absolute trajectories join
+    # the legacy independent ones smoothly and the relative series remain
+    # valid after link kill for pose reconstruction.
+    PARENT_ID = "vehicle"
+
+    def vehicle_on_grid(tg):
+        """Parent (vehicle) absolute ECEF position (N,3) and body-in-ECEF
+        attitude quaternion (N,4) [w,x,y,z] on an arbitrary time grid.
+
+        q_ecef = q_enu(lat,lon) * q_legacy_tf, normalized; lat/lon/alt are
+        interpolated from the vehicle's own trajectory grid.
+        """
+        tg = np.asarray(tg, dtype=float)
+        la = np.interp(tg, t, lat)
+        # Unwrap longitude before interpolating: the post-SECO orbit crosses the
+        # ±180° antimeridian once (between t=3733.5 s and t=3734.0 s), and naive
+        # interp of the wrapped values would collapse to ~0° at interior samples
+        # of the straddling interval (e.g. t=3733.75 s on the satellite's 0.25 s
+        # grid), putting the parent on the wrong side of the Earth. All downstream
+        # uses go through cos/sin, so any ±360° representative is equivalent.
+        lo = np.degrees(np.interp(tg, t, np.unwrap(np.radians(lon))))
+        al = np.interp(tg, t, alt)
+        P = np.asarray(lla_to_ecef(la, lo, al), dtype=float).T
+        Q = qnormalize_vec(qmul_vec(enu_to_ecef_quat(la, lo),
+                                    np.asarray(attitude_arrays(tg)["vehicle"], dtype=float)))
+        return P, Q
+
+    def child_v2_topics(part_id, tg, P_leg, q_legacy_enu, offset_body, t_kill,
+                        t_start, t_end, rel_max_points=4000):
+        """Ephemeris + relative_state topics for one child of the vehicle.
+
+        P_leg: (N,3) legacy absolute ECEF position on grid tg.
+        q_legacy_enu: legacy body-in-ENU quaternions on grid tg.
+        offset_body: local offset in the parent body frame, applied to the NEW
+        absolute trajectory, held through t_kill, faded to zero over 5 s.
+        """
+        tg = np.asarray(tg, dtype=float)
+        P_par, Q_par = vehicle_on_grid(tg)
+        w = fade_weight(tg, t_kill)
+        P_adj = (np.asarray(P_leg, dtype=float).reshape(len(tg), 3)
+                 + w[:, None] * qrotate_vec(Q_par, np.asarray(offset_body, dtype=float)))
+        la, lo, _ = ecef_to_lla_vec(P_adj)
+        Q_child = qnormalize_vec(qmul_vec(enu_to_ecef_quat(la, lo),
+                                          np.asarray(q_legacy_enu, dtype=float)))
+        eph = ephemeris_topic(part_id, tg, P_adj, t_start, t_end)
+        # Relative state in the parent body frame, from the ADJUSTED absolute
+        # trajectories (valid before and after the link kill):
+        #   q_rel = conj(q_parent_ecef) * q_child_ecef
+        #   p_rel = rotate(conj(q_parent_ecef), p_child_ecef - p_parent_ecef)
+        Q_par_inv = qconj_vec(Q_par)
+        p_rel = qrotate_vec(Q_par_inv, P_adj - P_par)
+        v_rel = gradient_or_zeros(p_rel, tg)
+        q_rel = qnormalize_vec(qmul_vec(Q_par_inv, Q_child))
+        rel = relative_state_topic(part_id, PARENT_ID, tg, p_rel, v_rel, q_rel,
+                                   t_start, t_end, max_points=rel_max_points)
+        return eph, rel
+
+    v2_topics = {}
+
+    # Earth: the legacy position anchor is a single sample at t=0, so the
+    # ephemeris is single-sample too and gets zero velocity/acceleration.
+    v2_topics["earth"] = [ephemeris_topic(
+        "earth", np.array([0.0]), np.asarray(lla_to_ecef(0.0, 0.0, 0.0)).reshape(1, 3),
+        0.0, T)]
+
+    # Vehicle: full 0..T trajectory (also the reference parent of every
+    # relative_state topic below).
+    v2_topics["vehicle"] = [ephemeris_topic(
+        "vehicle", t, np.asarray(lla_to_ecef(lat, lon, alt)).T, 0.0, T)]
+
+    # Stationary surface parts: constant ECEF position -> zero velocity.
+    v2_topics["boat"] = [ephemeris_topic(
+        "boat", t, np.asarray(lla_to_ecef(np.full_like(t, boat_lat),
+                                          np.full_like(t, boat_lon),
+                                          np.zeros_like(t))).T, 0.0, T)]
+    v2_topics["control_center"] = [ephemeris_topic(
+        "control_center", t, np.asarray(lla_to_ecef(np.full_like(t, LAT0 + 0.01),
+                                                    np.full_like(t, LON0),
+                                                    np.full_like(t, 12.0))).T, 0.0, T)]
+
+    # Booster: offset [0,0,-18] m in the vehicle body, held through staging
+    # (152 s), fading out by 157 s; lifetime follows the part (0..impact).
+    m_b = t <= t_impact_b + 1e-9
+    tg_b = t[m_b]
+    eph_b, rel_b = child_v2_topics(
+        "booster", tg_b,
+        np.asarray(lla_to_ecef(lat[m_b], b_lon[m_b], b_alt[m_b])).T,
+        np.asarray(att["booster"], dtype=float)[m_b],
+        (0.0, 0.0, -18.0), t_stag, 0.0, t_impact_b)
+    v2_topics["booster"] = [eph_b, rel_b]
+
+    # Fairing halves: offsets [±3,0,4] m, held through fairing separation
+    # (200 s), fading out by 205 s; lifetime 0..impact.
+    m_f = t <= t_impact_f + 1e-9
+    tg_f = t[m_f]
+    att_fair = np.asarray(att["fairing"], dtype=float)[m_f]
+    for part_id, lat_arr, offset in (("fairing_a", f_lat_a, (3.0, 0.0, 4.0)),
+                                     ("fairing_b", f_lat_b, (-3.0, 0.0, 4.0))):
+        eph_f, rel_f = child_v2_topics(
+            part_id, tg_f,
+            np.asarray(lla_to_ecef(lat_arr[m_f], f_lon[m_f], f_alt[m_f])).T,
+            att_fair, offset, t_fair, 0.0, t_impact_f)
+        v2_topics[part_id] = [eph_f, rel_f]
+
+    # Kick stage: born 460 s, offset [0,0,-8] m held through SECO (520 s),
+    # fading out by 525 s; new topics cover 460..T.
+    m_k = t >= 460.0 - 1e-9
+    tg_k = t[m_k]
+    eph_k, rel_k = child_v2_topics(
+        "kick_stage", tg_k,
+        np.asarray(lla_to_ecef(kick_lat[m_k], kick_lon[m_k], kick_alt[m_k])).T,
+        np.asarray(att_kick, dtype=float)[m_k],
+        (0.0, 0.0, -8.0), t_sep, 460.0, T)
+    v2_topics["kick_stage"] = [eph_k, rel_k]
+
+    # Satellite: born at 0 (payload onboard before SECO). New topics cover
+    # 0..T — before 520 s the vehicle trajectory plus the [0,0,8] m offset;
+    # from 520 s the existing fine-grid (0.25 s) satellite trajectory with the
+    # offset held through 520 s and faded out by 525 s. The legacy position/TF
+    # topics keep their 520..T lifetimes untouched.
+    tg_s_pre = t[t < t_sep]
+    tg_s = np.concatenate((tg_s_pre, t_sat))
+    P_leg_s = np.vstack((
+        np.asarray(lla_to_ecef(np.interp(tg_s_pre, t, lat),
+                               np.interp(tg_s_pre, t, lon),
+                               np.interp(tg_s_pre, t, alt))).T,
+        np.asarray(lla_to_ecef(sat_lat_f, sat_lon_f, sat_alt_f)).T,
+    ))
+    eph_s, rel_s = child_v2_topics(
+        "satellite", tg_s, P_leg_s,
+        np.asarray(attitude_arrays(tg_s)["satellite"], dtype=float),
+        (0.0, 0.0, 8.0), t_sep, 0.0, T, rel_max_points=12000)
+    v2_topics["satellite"] = [eph_s, rel_s]
+
+    # Electronics bay: TF-only part — no absolute ephemeris. Fixed [0,0,6] m
+    # local offset in the vehicle body and identity relative orientation over
+    # 0..T; its origin is reconstructed through this relative edge.
+    p_rel_e = np.tile(np.array([0.0, 0.0, 6.0]), (len(t), 1))
+    v2_topics["electronics_bay"] = [relative_state_topic(
+        "electronics_bay", PARENT_ID, t, p_rel_e, gradient_or_zeros(p_rel_e, t),
+        np.tile(np.array(IDENT), (len(t), 1)), 0.0, T)]
 
     events = [
         {"t": 0.0, "name": "liftoff", "kind": "imported"},
@@ -502,9 +890,14 @@ def build_demo_recording() -> dict:
             ],
         },
         {
-            # payload: separates from the vehicle at SECO and coasts in orbit
+            # payload: separates from the vehicle at SECO and coasts in orbit.
+            # born=0: the payload is physically onboard before SECO, so its NEW
+            # ephemeris/relative_state topics cover 0..T (vehicle trajectory +
+            # local offset before 520 s); the legacy topics below keep their
+            # original 520..T lifetimes and the separation event/kill at 520 s
+            # is unchanged.
             "id": "satellite", "label": "Satellite (deployed at SECO)", "parent": "vehicle",
-            "born": t_sep, "died": None,
+            "born": 0.0, "died": None,
             "model": {"kind": "satellite", "body_length": 2.0, "body_radius": 1.0, "panel_span": 6.0},
             "topics": [
                 tf_topic(t_sep, T, att_sat, t_sat),  # fine 0.25 s step
@@ -539,8 +932,13 @@ def build_demo_recording() -> dict:
         },
     ]
 
+    # Append the schema-v2 topics AFTER the legacy ones; the legacy topic
+    # lists above are left untouched (additive schema-v2 demo).
+    for p in parts:
+        p["topics"].extend(v2_topics.get(p["id"], ()))
+
     return {
-        "schema_version": "1.0-bag",
+        "schema_version": "2.0-bag",
         "name": "invented-ascent-multipart",
         "epoch": EPOCH,
         "duration_s": T,
@@ -568,10 +966,21 @@ def main() -> None:
         for part in rec["parts"]:
             for topic in part["topics"]:
                 s = topic["series"]
-                bag.append_series(topic_path(part["id"], topic["name"]),
-                                  ROS_TYPE_FOR_KIND[topic["type"]],
-                                  frame=topic.get("frame", ""),
-                                  t=s["t"], **{k: v for k, v in s.items() if k != "t"})
+                series = {k: v for k, v in s.items() if k != "t"}
+                path = topic_path(part["id"], topic["name"])
+                ros_type = ROS_TYPE_FOR_KIND[topic["type"]]
+                if topic["type"] in ("ephemeris", "relative_state"):
+                    # Schema-v2 types carry Header.frame_id and the numeric
+                    # frame/frame_type enum as series columns; scalar metadata
+                    # is broadcast by append_series. The legacy header-frame
+                    # keyword is NOT passed here — for ephemeris the series
+                    # `frame` key binds to that keyword through **series
+                    # (same routing as missionviz_msgs.bagio.write_bag).
+                    series.setdefault("frame_id", topic.get("frame", ""))
+                    bag.append_series(path, ros_type, t=s["t"], **series)
+                else:
+                    bag.append_series(path, ros_type, frame=topic.get("frame", ""),
+                                      t=s["t"], **series)
     n_msgs = sum(len(t["series"]["t"]) for p in rec["parts"] for t in p["topics"])
     print(f"wrote {OUT} ({OUT.stat().st_size/1024/1024:.1f} MB, {len(rec['parts'])} parts, "
           f"{sum(len(p['topics']) for p in rec['parts'])} topics, {len(rec['events'])} events, "
