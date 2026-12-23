@@ -23,7 +23,8 @@ Topics are real ROS types: /mviz/<part>/position is sensor_msgs/NavSatFix,
 /mviz/<part>/TF is geometry_msgs/QuaternionStamped (REAL attitude: the vehicle
 pitches over during ascent, the booster flips retrograde and tumbles, the
 fairings tumble, the satellite spins after SECO), scalars are std_msgs/Float64,
-text/consts std_msgs/String. Catalog latched on /mviz/meta, one
+text/consts std_msgs/String, and the constant aero/Cd coefficient matrix is a
+std_msgs/Float64MultiArray with labeled body-axis rows and columns. Catalog latched on /mviz/meta, one
 missionviz_msgs/Event per event on /mviz/events. Launch site 0 N, 52.78 W.
 
 Schema 2.0-bag (additive; every legacy topic above is kept unchanged as a
@@ -183,6 +184,30 @@ def const_topic(name, units, value, t_start, t_end, text=False):
         "name": name, "type": "text" if text else "scalar", "units": units,
         "const": True, "interp": "step", "t_start": t_start, "t_end": t_end,
         "series": {"t": [float(t_start)], "v": [value]},
+    }
+
+
+def matrix_const_topic(name, units, matrix, t_start, t_end, row_labels=None, column_labels=None):
+    """Constant 2-D Float64MultiArray, with optional row/column labels.
+
+    The browser receives the same ``v`` value column as other topics, except
+    each value is a nested row-major matrix rather than a scalar/string.
+    """
+    values = np.asarray(matrix, dtype=float)
+    if values.ndim != 2:
+        raise ValueError(f"matrix topic {name!r} must be two-dimensional")
+    rows, cols = values.shape
+    row_labels = list(row_labels or [f"row {i + 1}" for i in range(rows)])
+    column_labels = list(column_labels or [f"col {i + 1}" for i in range(cols)])
+    if len(row_labels) != rows or len(column_labels) != cols:
+        raise ValueError(f"matrix topic {name!r} labels do not match its shape")
+    return {
+        "name": name, "type": "matrix", "units": units,
+        "const": True, "interp": "step", "t_start": t_start, "t_end": t_end,
+        "series": {
+            "t": [float(t_start)], "v": [values.tolist()],
+            "row_labels": [row_labels], "column_labels": [column_labels],
+        },
     }
 
 
@@ -829,7 +854,13 @@ def build_demo_recording() -> dict:
                 scalar_topic("alt", "m", t, alt, 0.0, T),
                 scalar_topic("speed", "m/s", t, spd, 0.0, T),
                 scalar_topic("stage2/thrust", "kN", th_2_t, th_2_v, 154.0, 450.0),
-                const_topic("aero/Cd", "1", 0.32, 0.0, T),          # constant: drag coefficient
+                # Constant drag-coefficient matrix (body axes), stored as a
+                # standard ROS std_msgs/Float64MultiArray and shown as a table.
+                matrix_const_topic(
+                    "aero/Cd", "1",
+                    [[0.32, 0.01, 0.00], [0.01, 0.28, 0.02], [0.00, 0.02, 0.24]],
+                    0.0, T, row_labels=["x", "y", "z"], column_labels=["x", "y", "z"],
+                ),
                 const_topic("aero/Cm", "1", -0.05, 0.0, T),         # constant: pitching moment coeff
             ],
         },

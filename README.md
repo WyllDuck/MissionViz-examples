@@ -12,8 +12,8 @@ while the MissionViz app retains the core `missionviz_msgs` schema, reader, and
 writer package. Consequently, the generator requires that core package from a
 MissionViz checkout; it is not a standalone reimplementation of the message
 library. Generation requires an app core whose `missionviz_msgs` package includes
-`EphemerisSample`, `RelativeState`, and their `append_series` adapters; an older
-core will reject the new topic kinds.
+`EphemerisSample`, `RelativeState`, the `Float64MultiArray` matrix adapter, and
+their `append_series` support; an older core will reject the new topic kinds.
 
 ## Schema 2.0 trajectory and TF data
 
@@ -39,6 +39,31 @@ position/TF topics retain their original T+520..end lifetimes.
 
 See the app's `docs/schema-v2-bag.md` and `docs/wiki/trajectory.md` for exact
 message fields, units, quaternion order, wire encoding, and producer examples.
+
+## Matrix constants
+
+`/mviz/vehicle/aero/Cd` is a constant, labeled 3×3 drag-coefficient matrix stored
+as standard ROS `std_msgs/Float64MultiArray`, not as a scalar or a JSON string.
+Its values are row-major and its body-axis row/column names are retained using
+MissionViz's namespaced dimension-label convention. The web app displays the
+matrix as a table and includes its complete layout/data in the raw message
+inspector.
+
+Producers can use the same core adapter directly:
+
+```python
+bag.append_series(
+    "/mviz/vehicle/aero/Cd", "std_msgs/Float64MultiArray",
+    t=[0.0],
+    v=[[[0.32, 0.01, 0.0], [0.01, 0.28, 0.02], [0.0, 0.02, 0.24]]],
+    row_labels=[["x", "y", "z"]],
+    column_labels=[["x", "y", "z"]],
+)
+```
+
+A single vector/matrix broadcasts across multiple timestamps; a 3-D value or a
+ragged list supplies one matrix per sample. Labels may be one common flat list
+or one list per sample.
 
 ## Run as the app's `examples/` submodule
 
