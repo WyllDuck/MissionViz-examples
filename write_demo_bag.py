@@ -71,7 +71,7 @@ from pathlib import Path
 
 import numpy as np
 
-from missionviz_msgs.bagio import ROS_TYPE_FOR_KIND, EVENTS_TOPIC, META_TOPIC, meta_fields, topic_path
+from missionviz_msgs.bagio import ROS_TYPE_FOR_KIND, EVENTS_TOPIC, META_TOPIC, meta_fields, topic_path, event_fields
 from missionviz_msgs.rosbag import Rosbag
 
 DT = 0.5          # s
@@ -808,9 +808,27 @@ def build_demo_recording() -> dict:
         "antenna", PARENT_ID, t, p_rel_a, gradient_or_zeros(p_rel_a, t),
         np.tile(np.array(IDENT), (len(t), 1)), 0.0, T)]
 
+    # ---- event locations: one of the two position messages per event ----
+    # Absolute events carry a missionviz_msgs/EphemerisSample (ECEF, frame=1);
+    # the fairing impact is local to the vehicle body frame and carries a
+    # missionviz_msgs/RelativeState instead (resolved through the TF tree).
+    def eph_at(lat_v, lon_v, alt_v):
+        p = np.asarray(lla_to_ecef(lat_v, lon_v, alt_v)).reshape(3)
+        return {"type": "ephemeris", "position": [float(x) for x in p], "frame": 1,
+                "time_system": 0, "center_body": "EARTH", "frame_id": "ecef"}
+
+    i_maxq = int(np.argmin(np.abs(t - t_maxq)))
+    i_hitf = int(hitf[0]) if hitf.size else int(len(t) - 1)
+    # fairing_a impact point expressed in the vehicle body frame at impact time
+    P_par, Q_par = vehicle_on_grid(np.array([t_impact_f]))
+    P_fair = np.asarray(lla_to_ecef(f_lat_a[i_hitf], f_lon[i_hitf], 0.0)).reshape(1, 3)
+    p_rel_fair = qrotate_vec(qconj_vec(Q_par), P_fair - P_par).reshape(3)
+
     events = [
-        {"t": 0.0, "name": "liftoff", "kind": "imported"},
-        {"t": round(t_maxq, 1), "name": "max-Q", "kind": "derived"},
+        {"t": 0.0, "name": "liftoff", "kind": "imported",
+         "position": eph_at(LAT0, LON0, 0.0)},
+        {"t": round(t_maxq, 1), "name": "max-Q", "kind": "derived",
+         "position": eph_at(float(lat[i_maxq]), float(lon[i_maxq]), float(alt[i_maxq]))},
         {"t": 150.0, "name": "MECO-1", "kind": "imported"},
         {"t": t_stag, "name": "staging", "kind": "imported",
          "payload": {"frame_edges_killed": ["body:booster->vehicle"]}},
@@ -821,13 +839,18 @@ def build_demo_recording() -> dict:
         {"t": 460.0, "name": "kick-ignition", "kind": "imported"},
         {"t": 520.0, "name": "SECO", "kind": "imported"},
         {"t": t_sep, "name": "satellite-separation", "kind": "imported",
-         "payload": {"frame_edges_killed": ["body:satellite->vehicle"]}},
+         "payload": {"frame_edges_killed": ["body:satellite->vehicle"]},
+         "position": eph_at(lat_sep, lon_sep, alt_sep)},
         {"t": t_sep, "name": "kick-separation", "kind": "imported",
          "payload": {"frame_edges_killed": ["body:kick_stage->vehicle"]}},
         {"t": round(t_impact_f, 1), "name": "fairing-impact", "kind": "derived",
-         "payload": {"parts_died": ["fairing_a", "fairing_b"]}},
+         "payload": {"parts_died": ["fairing_a", "fairing_b"]},
+         "position": {"type": "relative", "reference_id": PARENT_ID, "target_id": "fairing_a",
+                      "frame_type": 1, "position": [float(x) for x in p_rel_fair],
+                      "orientation": [1.0, 0.0, 0.0, 0.0], "frame_id": "vehicle_body"}},
         {"t": round(t_impact_b, 1), "name": "booster-impact", "kind": "derived",
-         "payload": {"parts_died": ["booster"]}},
+         "payload": {"parts_died": ["booster"]},
+         "position": eph_at(float(lat[i_hit]), float(b_lon[i_hit]), 0.0)},
     ]
     events.sort(key=lambda e: e["t"])
 
@@ -1168,11 +1191,10 @@ def main() -> None:
         # latched catalog (rostopic pub -l style)
         bag.append(META_TOPIC, 0.0, latching=True,
                    msg_type="missionviz_msgs/RecordingMeta", fields=meta_fields(rec))
-        # one Event message per event
+        # one Event message per event (optional location as a position message)
         for ev in rec["events"]:
             bag.append(EVENTS_TOPIC, float(ev["t"]), msg_type="missionviz_msgs/Event",
-                       fields={"t": float(ev["t"]), "name": ev["name"], "kind": ev.get("kind", ""),
-                               "payload_json": json.dumps(ev.get("payload", {}))})
+                       fields=event_fields(ev))
         # series topics: /mviz/<part>/<topic>, appended per part as computed
         for part in rec["parts"]:
             for topic in part["topics"]:
