@@ -25,9 +25,10 @@ several objects).
 │   └── bagio.py               #   schema constants/topic helpers + write_bag() dict writer
 ├── cases/
 │   └── launch/                 # ── example recording cases ──
-│       ├── make_bag.py         #   entry point: regenerate the demo recording
-│       ├── write_demo_bag.py   #   the invented multipart launch scenario
-│       └── requirements.txt    #   generator dependencies (rosbags, lz4, numpy)
+│       ├── make_bag.py                     #   entry point: regenerate the demo recording
+│       ├── write_demo_bag.py               #   the invented multipart launch scenario
+│       ├── invented-ascent-multipart.bag   #   the committed demo recording (app default)
+│       └── requirements.txt                #   generator dependencies (rosbags, lz4, numpy)
 └── README.md
 ```
 
@@ -96,9 +97,10 @@ git submodule update --init generator
 python generator/cases/launch/make_bag.py
 ```
 
-The default output is `data/recordings/invented-ascent-multipart.bag` in the
-app checkout. Restart the app server after replacing the recording, or use its
-reload/watch workflow for an atomically replaced active bag.
+The default output is `generator/cases/launch/invented-ascent-multipart.bag`
+— the recording this repository ships and the file the app opens by default.
+Restart the app server after replacing the recording, or use its reload/watch
+workflow for an atomically replaced active bag.
 
 ### From a standalone checkout
 
@@ -107,16 +109,15 @@ python -m pip install -r cases/launch/requirements.txt
 MVIZ_BAG_OUT="$PWD/out/demo.bag" python cases/launch/make_bag.py
 ```
 
-Imports resolve entirely within this repository. `MVIZ_APP_ROOT` only controls
-where the *default output* goes (it defaults to the parent of this repository,
-which is correct when mounted as `<MissionViz>/generator`).
+Imports resolve entirely within this repository, and the default output is
+this case's own recording at `cases/launch/invented-ascent-multipart.bag`
+(committed in this repository).
 
 ## Configuration
 
 | Variable | Meaning |
 |---|---|
-| `MVIZ_APP_ROOT` | MissionViz checkout used for the **default output path** only (imports never come from the app). Defaults to the parent of this repository. |
-| `MVIZ_BAG_OUT` | Exact output `.bag` path. Defaults to `<MVIZ_APP_ROOT>/data/recordings/invented-ascent-multipart.bag`. Parent directories are created automatically. |
+| `MVIZ_BAG_OUT` | Exact output `.bag` path. Defaults to `cases/launch/invented-ascent-multipart.bag` (this case's committed recording). Parent directories are created automatically. |
 
 ## Validation and determinism
 
@@ -136,7 +137,7 @@ tmp="$(mktemp -d)"
 MVIZ_BAG_OUT="$tmp/a.bag" python cases/launch/make_bag.py
 MVIZ_BAG_OUT="$tmp/b.bag" python cases/launch/make_bag.py
 cmp "$tmp/a.bag" "$tmp/b.bag"
-cmp "$tmp/a.bag" /path/to/MissionViz/data/recordings/invented-ascent-multipart.bag
+cmp "$tmp/a.bag" cases/launch/invented-ascent-multipart.bag
 ```
 
 Cross-environment differences should be investigated with semantic catalog/raw

@@ -1,12 +1,11 @@
 """Generate the invented multi-part launch recording as schema 3.0-bag.
 
     python cases/launch/make_bag.py
-        -> data/recordings/invented-ascent-multipart.bag
+        -> cases/launch/invented-ascent-multipart.bag
 
 The missionviz_msgs package lives at this repository's root, so generation is
-standalone. Set MVIZ_APP_ROOT to the MissionViz checkout when running
-standalone (output defaults to its data/recordings); set MVIZ_BAG_OUT to
-override the output recording path.
+standalone. The output defaults to this case's own recording next to this
+file; set MVIZ_BAG_OUT to override the output recording path.
 
 The scenario, trajectory/orbit mathematics, events, segments, and telemetry
 series are retained from the original demo. The emission layer is now
@@ -53,12 +52,10 @@ import numpy as np
 # missionviz_msgs/ lives at this repository's root (message definitions +
 # rosbag generation code).  Keep direct execution and standalone imports
 # working as well, without changing the caller's path.  The output defaults to
-# the MissionViz app's data/recordings when this repo is mounted as
-# <MissionViz>/generator; MVIZ_APP_ROOT overrides the app checkout.
+# this case's own recording (cases/launch/invented-ascent-multipart.bag).
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-_APP_ROOT = Path(os.environ.get("MVIZ_APP_ROOT", str(_REPO_ROOT.parent))).resolve()
 
 from missionviz_msgs.bagio import write_bag
 
@@ -71,7 +68,7 @@ EPOCH_HOUR = 8.5     # UTC hour in EPOCH; included in the solar hour angle
 MU = 3.986004418e14   # m^3/s^2, Earth gravitational parameter (two-body orbit)
 E2 = 6.69437999014e-3  # WGS84 first eccentricity squared
 
-_DEFAULT_OUT = _APP_ROOT / "data" / "recordings" / "invented-ascent-multipart.bag"
+_DEFAULT_OUT = Path(__file__).resolve().parent / "invented-ascent-multipart.bag"
 OUT = Path(os.environ.get("MVIZ_BAG_OUT", str(_DEFAULT_OUT)))
 
 # Vehicle keyframes: (t_s, alt_m, downrange_m, speed_mps)
