@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>missionviz_msgs</name>
+  <version>1.0.0</version>
+  <description>MissionViz recording metadata messages (ROS1). A recording is a
+    .bag with a latched missionviz_msgs/RecordingMeta on /mviz/meta, one
+    missionviz_msgs/Event per event on /mviz/events, and typed series on
+    /mviz/&lt;part&gt;/&lt;topic&gt;.</description>
+  <maintainer email="felix@localhost">felix</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <export>
+    <build_type>catkin</build_type>
+  </export>
+</package>

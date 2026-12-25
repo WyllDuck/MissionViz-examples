@@ -1,10 +1,12 @@
 """Generate the invented multi-part launch recording as schema 3.0-bag.
 
-    python make_bag.py
+    python cases/launch/make_bag.py
         -> data/recordings/invented-ascent-multipart.bag
 
-Set MVIZ_APP_ROOT to the MissionViz checkout when running standalone through
-make_bag.py. Set MVIZ_BAG_OUT to override the output recording path.
+The missionviz_msgs package lives at this repository's root, so generation is
+standalone. Set MVIZ_APP_ROOT to the MissionViz checkout when running
+standalone (output defaults to its data/recordings); set MVIZ_BAG_OUT to
+override the output recording path.
 
 The scenario, trajectory/orbit mathematics, events, segments, and telemetry
 series are retained from the original demo. The emission layer is now
@@ -48,11 +50,15 @@ from pathlib import Path
 
 import numpy as np
 
-# make_bag.py sets this up for the normal entry point.  Keep direct execution
-# and standalone imports working as well, without changing the caller's path.
-_APP_ROOT = Path(os.environ.get("MVIZ_APP_ROOT", str(Path(__file__).resolve().parent.parent))).resolve()
-if str(_APP_ROOT) not in sys.path:
-    sys.path.insert(0, str(_APP_ROOT))
+# missionviz_msgs/ lives at this repository's root (message definitions +
+# rosbag generation code).  Keep direct execution and standalone imports
+# working as well, without changing the caller's path.  The output defaults to
+# the MissionViz app's data/recordings when this repo is mounted as
+# <MissionViz>/generator; MVIZ_APP_ROOT overrides the app checkout.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+_APP_ROOT = Path(os.environ.get("MVIZ_APP_ROOT", str(_REPO_ROOT.parent))).resolve()
 
 from missionviz_msgs.bagio import write_bag
 
