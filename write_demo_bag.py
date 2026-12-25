@@ -1,15 +1,30 @@
-"""Generate the invented multi-part launch recording as a ROS1 .bag.
+"""Generate the invented multi-part launch recording as schema 3.0-bag.
 
     python make_bag.py
         -> data/recordings/invented-ascent-multipart.bag
 
-Set MVIZ_APP_ROOT to the MissionViz checkout when running standalone.
-Set MVIZ_BAG_OUT to override the output recording path.
+Set MVIZ_APP_ROOT to the MissionViz checkout when running standalone through
+make_bag.py. Set MVIZ_BAG_OUT to override the output recording path.
 
-The scenario is assembled deterministically and written with the append-style
-`Rosbag` builder. The .bag file is materialized atomically when the `with`
-block exits — the same publication pattern a Jupyter notebook can use to
-publish a recording incrementally.
+The scenario, trajectory/orbit mathematics, events, segments, and telemetry
+series are retained from the original demo. The emission layer is now
+object-based: absolute and relative positions are carried by full Object
+snapshots on /mviz/objects, while telemetry lives in a FLAT catalog of
+free-form data topics outside the reserved /mviz/ namespace. Objects connect
+to those topics through /mviz/objects/<id>/topics TopicList messages; a topic
+may be connected to several objects.
+
+The internal _build_legacy_demo_recording() function is deliberately retained
+as the mathematical/data source. build_demo_recording() converts that source
+to the recording dict accepted by missionviz_msgs.bagio.write_bag(), and main()
+publishes the resulting ROS1/lz4 bag atomically. Position snapshots are
+resampled to a deterministic 1 Hz grid. Original high-rate ephemeris series
+are retained as /ephemeris/<object> data topics for lossless compatibility;
+the reader additionally serves each intrinsic snapshot position as the virtual
+/mviz/objects/<id>/position topic. Legacy NavSatFix position topics are
+dropped, and bay/antenna relative position is represented by RELATIVE
+snapshots rather than duplicate /tf data topics. The other original
+relative-state edge series are retained as /tf/<object> data topics.
 
 Scenario (all invented, plausible-looking):
   - stage 1 (booster) burns 0-150 s, MECO-1, staging at 152 s; the booster then
@@ -19,60 +34,27 @@ Scenario (all invented, plausible-looking):
   - a drone ship waits at the booster splashdown point; a control center sits
     next to the launch pad
 
-Topics are real ROS types: /mviz/<part>/position is sensor_msgs/NavSatFix,
-/mviz/<part>/TF is geometry_msgs/QuaternionStamped (REAL attitude: the vehicle
-pitches over during ascent, the booster flips retrograde and tumbles, the
-fairings tumble, the satellite spins after SECO), scalars are std_msgs/Float64,
-text/consts are std_msgs/String, and the constant aero/Cd + aero/Cm coefficient
-matrices are std_msgs/Float64MultiArray with labeled body-axis rows/columns.
-Catalog latched on /mviz/meta, one missionviz_msgs/Event per event on
-/mviz/events. Launch site 0 N, 52.78 W.
-
-Schema 2.0-bag (additive trajectory/TF topics; legacy position/attitude and
-most telemetry remain as compatibility views):
-  - /mviz/<part>/ephemeris — missionviz_msgs/EphemerisSample on earth, vehicle,
-    booster, fairing_a, fairing_b, kick_stage, satellite, boat, control_center
-    (NOT electronics_bay or antenna, which stay TF-only). Absolute ECEF position with
-    velocity/acceleration from numpy gradient on the sample time grid;
-    frame=1 (FRAME_ECEF), time_system=0 (TIME_UTC), center_body="EARTH",
-    frame_id="ecef", object_id=<part id>. Scalar metadata is broadcast by
-    append_series.
-  - /mviz/<part>/relative_state — missionviz_msgs/RelativeState on
-    electronics_bay, antenna, booster, fairing_a, fairing_b, kick_stage,
-    satellite. Position/velocity/orientation are in the reference parent's
-    body frame, frame_type=1 (FRAME_BODY), reference_id="vehicle",
-    target_id=<part id>, and frame_id="vehicle_body". Positioned children are
-    computed from the NEW absolute trajectories:
-    q_rel = conj(q_parent_ecef) * q_child_ecef and
-    p_rel = rotate(conj(q_parent_ecef), p_child_ecef - p_parent_ecef), with
-    legacy body-in-ENU quaternions converted via q_ecef = q_enu(lat,lon) *
-    q_legacy_tf. Positioned children carry small body-frame offsets that are
-    held through their frame_edges_killed time and fade linearly to zero over
-    5 s, so the new absolute trajectories join the legacy independent ones
-    smoothly and the relative series stay valid after link kill.
-    electronics_bay and antenna have no absolute ephemeris: fixed [0,0,6] m
-    and [0,0,7.5] m offsets in the vehicle body with identity relative
-    orientation over 0..T. The antenna sits 1.5 m above the bay while both
-    edges retain the schema's absolute vehicle parent.
-  - The satellite part is born at 0 (payload physically onboard before SECO);
-    its legacy topics keep their 520..T lifetimes while the new ephemeris and
-    relative_state cover 0..T (vehicle trajectory + offset before 520 s).
-
-Generation requires a MissionViz app core whose missionviz_msgs provides
-EphemerisSample/RelativeState and append_series support for them (schema
-2.0-bag); with an older core the new topic kinds are unknown and writing
-fails. Set MVIZ_BAG_OUT to write somewhere other than the app's recording.
+The object tree is intentionally not identical to the TF tree: antenna is a
+child of electronics_bay and satellite is a child of kick_stage, while their
+relative TF references remain vehicle where required. telecom_net and
+electrical_grid are abstract objects (snapshots without position or geometry)
+and demonstrate aggregate/shared topic connections. Launch site 0 N, 52.78 W.
 """
 
-import json
 import math
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 
-from missionviz_msgs.bagio import ROS_TYPE_FOR_KIND, EVENTS_TOPIC, META_TOPIC, meta_fields, topic_path, event_fields
-from missionviz_msgs.rosbag import Rosbag
+# make_bag.py sets this up for the normal entry point.  Keep direct execution
+# and standalone imports working as well, without changing the caller's path.
+_APP_ROOT = Path(os.environ.get("MVIZ_APP_ROOT", str(Path(__file__).resolve().parent.parent))).resolve()
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
+
+from missionviz_msgs.bagio import write_bag
 
 DT = 0.5          # s
 T = 6000.0        # s, recording duration (ascent ~520 s + ~1.1 orbits after SECO)
@@ -83,7 +65,7 @@ EPOCH_HOUR = 8.5     # UTC hour in EPOCH; included in the solar hour angle
 MU = 3.986004418e14   # m^3/s^2, Earth gravitational parameter (two-body orbit)
 E2 = 6.69437999014e-3  # WGS84 first eccentricity squared
 
-_DEFAULT_OUT = Path(__file__).resolve().parent.parent / "data" / "recordings" / "invented-ascent-multipart.bag"
+_DEFAULT_OUT = _APP_ROOT / "data" / "recordings" / "invented-ascent-multipart.bag"
 OUT = Path(os.environ.get("MVIZ_BAG_OUT", str(_DEFAULT_OUT)))
 
 # Vehicle keyframes: (t_s, alt_m, downrange_m, speed_mps)
@@ -525,7 +507,7 @@ def relative_state_topic(target_id, reference_id, tg, pos_rel, vel_rel, q_rel,
     }
 
 
-def build_demo_recording() -> dict:
+def _build_legacy_demo_recording() -> dict:
     t = np.arange(0.0, T + DT, DT)
     alt = np.interp(t, [k[0] for k in KF], [k[1] for k in KF])
     down = np.interp(t, [k[0] for k in KF], [k[2] for k in KF])
@@ -1067,114 +1049,594 @@ def build_demo_recording() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Schema 3.0 emission
+# ---------------------------------------------------------------------------
+
+SNAPSHOT_DT = 1.0
+TF_EDGE_IDS = ("booster", "fairing_a", "fairing_b", "kick_stage", "satellite")
+RETAIN_ABSOLUTE_EPHEMERIS_TOPICS = True
+
+# The legacy scenario leaves the kick stage alive through the end of the
+# recording (died=None).  The schema-3 demo brief asks for a post-SECO
+# deactivation but refers to a non-existent legacy death time.  Retire it at
+# the recording boundary rather than inventing a new mid-mission event; this
+# is the one deliberate lifetime adaptation in the conversion.
+KICK_STAGE_DEACTIVATION = T
+
+
+def _flat_topic(topic: dict, path: str, name: str | None = None) -> dict:
+    """Add the schema-3 path and normalize all TopicInfo fields.
+
+    The series object is intentionally not copied or rounded here: mapped
+    legacy topics therefore retain their original samples byte-for-value.
+    Display names follow the new path unless a caller supplies one explicitly.
+    """
+    return {
+        "path": path,
+        "name": path.rsplit("/", 1)[-1] if name is None else name,
+        "type": topic["type"],
+        "units": topic.get("units", ""),
+        "frame": topic.get("frame", ""),
+        "t_start": float(topic["t_start"]),
+        "t_end": float(topic["t_end"]),
+        "const": bool(topic.get("const", False)),
+        "interp": topic.get("interp", ""),
+        "max_points": int(topic.get("max_points", 0)),
+        "series": topic["series"],
+    }
+
+
+def _legacy_topic_path(part_id: str, topic: dict) -> str | None:
+    """Map one legacy /mviz/<part>/<name> topic to its new own-namespace path.
+
+    None means that the topic is intentionally represented by object snapshots
+    instead of a standalone data stream.  NavSatFix is always dropped.  The
+    absolute ephemeris streams are retained under /ephemeris so that the
+    instruction to preserve every other legacy series remains literal.
+    """
+    name = topic["name"]
+    kind = topic["type"]
+    if kind == "position_lla" or name == "position":
+        return None
+    if kind == "ephemeris" or name == "ephemeris":
+        return f"/ephemeris/{part_id}" if RETAIN_ABSOLUTE_EPHEMERIS_TOPICS else None
+    if kind == "relative_state" or name == "relative_state":
+        # Bay and antenna get intrinsic RELATIVE snapshots and hence a virtual
+        # relative_state topic from the reader.  The other edges remain real
+        # data topics so the TF graph retains its original high-rate series.
+        return f"/tf/{part_id}" if part_id in TF_EDGE_IDS else None
+    if kind == "quaternion" or name == "TF":
+        return f"/attitude/{part_id}"
+    if part_id == "earth":
+        # Legacy earth names already have the desired environment suffix.
+        return f"/environment/{name}"
+    if name == "stage2/thrust":
+        return f"/propulsion/{part_id}/thrust"
+    if name == "thrust":
+        return f"/propulsion/{part_id}/thrust"
+    if name == "datalink/throughput":
+        return f"/telecom/{part_id}/datalink_throughput"
+    if name == "power/consumption":
+        return f"/electrical/{part_id}/power_consumption"
+    if name == "battery/voltage":
+        # Keep the satellite's original payload channel separate from the new
+        # shared electrical bus voltage channel added below.
+        return f"/payload/{part_id}/battery_voltage"
+    if name == "shaft/rpm":
+        return f"/status/{part_id}/shaft_rpm"
+    if name == "staff/count":
+        return f"/status/{part_id}/staff_count"
+    if name == "fw/version":
+        return f"/status/{part_id}/fw_version"
+    if name in ("alt", "speed"):
+        return f"/status/{part_id}/{name}"
+    if name in ("name", "mass", "status"):
+        return f"/status/{part_id}/{name}"
+    if name.startswith("aero/"):
+        return f"/aero/{part_id}/{name.split('/', 1)[1]}"
+    raise ValueError(f"no schema-3 path mapping for legacy topic {part_id}/{name}")
+
+
+def _marker(kind: str, scale, color) -> dict:
+    """Create an RViz primitive marker using metres and RGBA floats."""
+    return {
+        "type": kind,
+        "scale": [float(v) for v in scale],
+        "color": [float(v) for v in color],
+    }
+
+
+def _object_geometry(object_id: str, legacy_part: dict) -> dict | None:
+    """Translate the old model dimensions to schema-3 marker geometry.
+
+    RViz cylinder scale.x/y are diameters and scale.z is the length.  Cube
+    scales are full side lengths.  Colors are deterministic demo choices; the
+    vehicle explicitly retains a light-gray body.
+    """
+    model = legacy_part.get("model") or {}
+    if object_id == "earth":
+        return None
+    if object_id == "vehicle":
+        r = float(model.get("body_radius", 2.5))
+        length = float(model.get("body_length", 20.0))
+        return _marker("cylinder", (2 * r, 2 * r, length), (0.75, 0.75, 0.75, 1.0))
+    if object_id == "electronics_bay":
+        return _marker("cube", (1.2, 1.2, 0.8), (0.20, 0.55, 0.90, 1.0))
+    if object_id == "antenna":
+        return _marker("cylinder", (0.20, 0.20, 3.0), (0.95, 0.65, 0.15, 1.0))
+    if object_id == "booster":
+        r = float(model.get("body_radius", 2.5))
+        length = float(model.get("body_length", 30.0))
+        return _marker("cylinder", (2 * r, 2 * r, length), (0.80, 0.35, 0.20, 1.0))
+    if object_id in ("fairing_a", "fairing_b"):
+        r = float(model.get("body_radius", 2.5))
+        length = float(model.get("body_length", 6.0))
+        color = (0.85, 0.85, 0.90, 1.0) if object_id == "fairing_a" else (0.65, 0.70, 0.80, 1.0)
+        return _marker("cylinder", (2 * r, 2 * r, length), color)
+    if object_id == "kick_stage":
+        r = float(model.get("body_radius", 1.2))
+        length = float(model.get("body_length", 4.0))
+        return _marker("cylinder", (2 * r, 2 * r, length), (0.55, 0.80, 0.45, 1.0))
+    if object_id == "satellite":
+        return _marker("cube", (2.0, 2.0, 2.0), (0.95, 0.80, 0.20, 1.0))
+    if object_id == "boat":
+        return _marker("cube", (8.0, 45.0, 7.0), (0.20, 0.45, 0.75, 1.0))
+    if object_id == "control_center":
+        return _marker("cube", (40.0, 30.0, 25.0), (0.55, 0.55, 0.60, 1.0))
+    return None
+
+
+def _snapshot_times(born: float, died: float | None, object_id: str) -> list[tuple[float, int]]:
+    """Return chronological (time, state) pairs for one object's snapshots.
+
+    A deactivated object gets a final full snapshot at its exact death time;
+    regular samples strictly precede it, avoiding duplicate virtual-position
+    timestamps.  Earth retains the old single-sample ephemeris semantics.
+    """
+    if object_id == "earth":
+        return [(0.0, 0)]
+    if died is None:
+        ts = np.arange(float(born), T + SNAPSHOT_DT * 0.5, SNAPSHOT_DT, dtype=float)
+        ts = ts[ts <= T + 1e-9]
+        if not len(ts) or ts[-1] < T - 1e-9:
+            ts = np.append(ts, T)
+        return [(round(float(t), 6), 0) for t in ts]
+    ts = np.arange(float(born), float(died), SNAPSHOT_DT, dtype=float)
+    ts = ts[ts < float(died) - 1e-9]
+    samples = [(round(float(t), 6), 0) for t in ts]
+    samples.append((round(float(died), 6), 1))
+    return samples
+
+
+def _source_series(topic: dict, key: str, width: int) -> tuple[np.ndarray, np.ndarray]:
+    series = topic["series"]
+    t = np.asarray(series["t"], dtype=float)
+    values = np.asarray(series[key], dtype=float).reshape(len(t), width)
+    return t, values
+
+
+def _interpolate_source(source_t: np.ndarray, values: np.ndarray, query_t: np.ndarray) -> np.ndarray:
+    """Interpolate each column, broadcasting a single-source-sample series."""
+    query_t = np.asarray(query_t, dtype=float)
+    if len(source_t) == 1:
+        return np.repeat(values[:1], len(query_t), axis=0)
+    return np.column_stack([np.interp(query_t, source_t, values[:, j]) for j in range(values.shape[1])])
+
+
+def _rounded_vector(values) -> list[float]:
+    return [round(float(v), 6) for v in values]
+
+
+def _ephemeris_snapshot_position(object_id: str, source: dict, query_t: np.ndarray) -> list[dict]:
+    source_t, position = _source_series(source, "position", 3)
+    _, velocity = _source_series(source, "velocity", 3)
+    _, acceleration = _source_series(source, "acceleration", 3)
+    p = _interpolate_source(source_t, position, query_t)
+    v = _interpolate_source(source_t, velocity, query_t)
+    a = _interpolate_source(source_t, acceleration, query_t)
+    return [
+        {
+            "type": "ephemeris",
+            "position": _rounded_vector(p[i]),
+            "velocity": _rounded_vector(v[i]),
+            "acceleration": _rounded_vector(a[i]),
+            "frame": 1,  # FRAME_ECEF
+            "time_system": 0,  # TIME_UTC
+            "center_body": "EARTH",
+            "frame_id": "ecef",
+            "object_id": object_id,
+            "propagator": EPHEMERIS_PROPAGATOR,
+        }
+        for i in range(len(query_t))
+    ]
+
+
+def _relative_snapshot_position(object_id: str, source: dict, query_t: np.ndarray) -> list[dict]:
+    source_t, position = _source_series(source, "position", 3)
+    _, velocity = _source_series(source, "velocity", 3)
+    _, orientation = _source_series(source, "orientation", 4)
+    p = _interpolate_source(source_t, position, query_t)
+    v = _interpolate_source(source_t, velocity, query_t)
+    q = _interpolate_source(source_t, orientation, query_t)
+    q = qnormalize_vec(q)
+    return [
+        {
+            "type": "relative",
+            "reference_id": "vehicle",
+            "target_id": object_id,
+            "frame_type": 1,  # FRAME_BODY
+            "frame_id": "vehicle_body",
+            "position": _rounded_vector(p[i]),
+            "velocity": _rounded_vector(v[i]),
+            "orientation": _rounded_vector(q[i]),
+        }
+        for i in range(len(query_t))
+    ]
+
+
+def _new_scalar_topic(path: str, name: str, units: str, t: np.ndarray, values: np.ndarray) -> dict:
+    topic = scalar_topic(name, units, t, values, 0.0, T)
+    return _flat_topic(topic, path, name)
+
+
+def build_demo_recording() -> dict:
+    """Build the deterministic schema-3 recording dict from the legacy source."""
+    legacy = _build_legacy_demo_recording()
+    legacy_parts = {part["id"]: part for part in legacy["parts"]}
+    topics: list[dict] = []
+    connections: dict[str, list[str]] = {part_id: [] for part_id in legacy_parts}
+    connections.update({"telecom_net": [], "electrical_grid": []})
+
+    def connect(object_id: str, path: str) -> None:
+        if path not in connections[object_id]:
+            connections[object_id].append(path)
+
+    # Map every legacy series except the explicitly replaced position streams.
+    for part in legacy["parts"]:
+        part_id = part["id"]
+        for topic in part["topics"]:
+            path = _legacy_topic_path(part_id, topic)
+            if path is None:
+                continue
+            topics.append(_flat_topic(topic, path))
+            connect(part_id, path)
+
+    # The checked-in legacy demo has no shared/network channels with these
+    # names.  Add deterministic, plausible series for the required schema-3
+    # demonstrations instead of silently omitting the requested connections.
+    grid = np.arange(0.0, T + SNAPSHOT_DT * 0.5, SNAPSHOT_DT, dtype=float)
+    grid = grid[grid <= T + 1e-9]
+    new_topics = [
+        (
+            _new_scalar_topic(
+                "/telecom/link_quality", "link_quality", "1", grid,
+                np.clip(0.97 + 0.02 * np.sin(2 * np.pi * grid / 120.0)
+                        + 0.01 * np.cos(2 * np.pi * grid / 37.0), 0.0, 1.0),
+            ),
+            ("vehicle", "boat", "control_center", "satellite", "telecom_net"),
+        ),
+        (
+            _new_scalar_topic(
+                "/electrical/battery_voltage", "battery_voltage", "V", grid,
+                28.0 + 0.5 * np.sin(2 * np.pi * grid / 60.0),
+            ),
+            ("vehicle", "electronics_bay", "electrical_grid"),
+        ),
+        (
+            _new_scalar_topic(
+                "/telecom/vehicle/datalink_throughput", "datalink_throughput", "kbps", grid,
+                900.0 + 300.0 * np.sin(2 * np.pi * grid / 45.0)
+                + 100.0 * np.sin(2 * np.pi * grid / 17.0),
+            ),
+            ("vehicle", "telecom_net"),
+        ),
+        (
+            _new_scalar_topic(
+                "/telecom/boat/datalink_throughput", "datalink_throughput", "kbps", grid,
+                250.0 + 100.0 * np.sin(2 * np.pi * grid / 80.0),
+            ),
+            ("boat", "telecom_net"),
+        ),
+        (
+            _new_scalar_topic(
+                "/telecom/control_center/datalink_throughput", "datalink_throughput", "kbps", grid,
+                400.0 + 150.0 * np.sin(2 * np.pi * grid / 120.0),
+            ),
+            ("control_center",),
+        ),
+        (
+            _new_scalar_topic(
+                "/electrical/vehicle/power_consumption", "power_consumption", "W", grid,
+                300.0 + 100.0 * np.sin(2 * np.pi * grid / 90.0)
+                + 50.0 * np.sin(2 * np.pi * grid / 13.0),
+            ),
+            ("vehicle", "electrical_grid"),
+        ),
+    ]
+    for topic, object_ids in new_topics:
+        topics.append(topic)
+        for object_id in object_ids:
+            connect(object_id, topic["path"])
+
+    # The bay's original power channel is also part of the abstract grid view.
+    connect("electrical_grid", "/electrical/electronics_bay/power_consumption")
+
+    # The old antenna had only TF/relative_state.  Add the status channel that
+    # the object-based demo brief explicitly requires.
+    antenna_status = _flat_topic(
+        const_topic("status", "", "nominal", 0.0, T, text=True),
+        "/status/antenna/status", "status",
+    )
+    topics.append(antenna_status)
+    connect("antenna", antenna_status["path"])
+
+    # Object order is part of the deterministic demo contract.
+    object_specs = [
+        ("earth", "Earth", None, "ephemeris"),
+        ("vehicle", "Vehicle (stage 2)", None, "ephemeris"),
+        ("electronics_bay", "Electronics bay", "vehicle", "relative"),
+        ("antenna", "Antenna", "electronics_bay", "relative"),
+        ("booster", "Booster (stage 1)", "vehicle", "ephemeris"),
+        ("fairing_a", "Fairing half A", "vehicle", "ephemeris"),
+        ("fairing_b", "Fairing half B", "vehicle", "ephemeris"),
+        ("kick_stage", "Kick stage", "vehicle", "ephemeris"),
+        ("satellite", "Satellite", "kick_stage", "ephemeris"),
+        ("boat", "Drone ship", None, "ephemeris"),
+        ("control_center", "Control center", None, "ephemeris"),
+        ("telecom_net", "Telecom network", None, None),
+        ("electrical_grid", "Electrical grid", None, None),
+    ]
+    objects = []
+    for object_id, label, parent, position_kind in object_specs:
+        if position_kind is None:
+            # Abstract objects still need snapshots for the reader to discover
+            # them; POSITION_NONE makes the reader mark them abstract.
+            samples = [
+                {"t": 0.0, "state": 0, "position": None, "geometry": None},
+                {"t": T, "state": 0, "position": None, "geometry": None},
+            ]
+            objects.append({
+                "id": object_id, "label": label, "parent": parent,
+                "samples": samples,
+                "connections": {"t": [0.0], "topics": [list(connections[object_id])]},
+            })
+            continue
+
+        part = legacy_parts[object_id]
+        born = float(part.get("born", 0.0))
+        died = part.get("died")
+        if object_id == "kick_stage" and died is None:
+            died = KICK_STAGE_DEACTIVATION
+        died = float(died) if died is not None else None
+        timed_samples = _snapshot_times(born, died, object_id)
+        query_t = np.asarray([t for t, _state in timed_samples], dtype=float)
+        source_kind = "relative_state" if position_kind == "relative" else position_kind
+        source = next(topic for topic in part["topics"] if topic["type"] == source_kind)
+        if position_kind == "ephemeris":
+            positions = _ephemeris_snapshot_position(object_id, source, query_t)
+        else:
+            positions = _relative_snapshot_position(object_id, source, query_t)
+        geometry = _object_geometry(object_id, part)
+        samples = []
+        for i, ((t, state), position) in enumerate(zip(timed_samples, positions)):
+            sample = {"t": t, "state": state, "position": position}
+            # The reader retains the latest marker, so later snapshots omit it.
+            if i == 0 and geometry is not None:
+                sample["geometry"] = geometry
+            samples.append(sample)
+        objects.append({
+            "id": object_id, "label": label, "parent": parent,
+            "samples": samples,
+            "connections": {"t": [0.0], "topics": [list(connections[object_id])]},
+        })
+
+    return {
+        "schema_version": "3.0-bag",
+        "name": legacy["name"],
+        "epoch": legacy["epoch"],
+        "duration_s": legacy["duration_s"],
+        "events": legacy["events"],
+        "segments": legacy["segments"],
+        "topics": topics,
+        "objects": objects,
+    }
+
+
 def validate_demo_recording(rec: dict) -> None:
-    """Fail before publication if the demo violates its data/UI contracts."""
+    """Fail before publication if the schema-3 demo violates its contracts."""
     def require(condition, message):
         if not condition:
             raise ValueError(f"invalid demo recording: {message}")
 
     duration = float(rec["duration_s"])
-    parts = {part["id"]: part for part in rec["parts"]}
-    require(len(parts) == len(rec["parts"]), "duplicate part id")
-    topics = {}
-    for part in rec["parts"]:
-        part_id = part["id"]
-        born = float(part.get("born", 0.0))
-        died = part.get("died")
-        require(0.0 <= born <= duration, f"{part_id} born outside recording")
-        require(died is None or born <= float(died) <= duration,
-                f"{part_id} invalid death time")
-        require(not part.get("parent") or part["parent"] in parts,
-                f"{part_id} has unknown static parent")
-        names = set()
-        for topic in part["topics"]:
-            name = topic["name"]
-            require(name not in names, f"{part_id} duplicate topic {name}")
-            names.add(name)
-            path = topic_path(part_id, name)
-            require(path not in topics, f"duplicate topic path {path}")
-            topics[path] = topic
-            start, end = float(topic["t_start"]), float(topic["t_end"])
-            require(0.0 <= start <= end <= duration, f"{path} invalid lifetime")
-            series = topic["series"]
-            tg = np.asarray(series["t"], dtype=float)
-            require(tg.ndim == 1 and len(tg) > 0 and np.isfinite(tg).all(),
-                    f"{path} invalid sample times")
-            require(np.all(np.diff(tg) > 0), f"{path} sample times not increasing")
-            require(tg[0] >= start - 1e-6 and tg[-1] <= end + 1e-6,
-                    f"{path} samples outside declared lifetime")
-            kind = topic["type"]
-            if kind in ("ephemeris", "relative_state"):
-                for key in ("position", "velocity"):
-                    values = np.asarray(series[key], dtype=float)
-                    require(values.shape == (len(tg), 3) and np.isfinite(values).all(),
-                            f"{path} invalid {key}")
+    require(rec.get("schema_version") == "3.0-bag", "wrong schema version")
+    objects = {obj["id"]: obj for obj in rec["objects"]}
+    require(len(objects) == len(rec["objects"]), "duplicate object id")
+    expected_ids = {
+        "earth", "vehicle", "electronics_bay", "antenna", "booster",
+        "fairing_a", "fairing_b", "kick_stage", "satellite", "boat",
+        "control_center", "telecom_net", "electrical_grid",
+    }
+    require(set(objects) == expected_ids, "object inventory mismatch")
+    topics = {topic["path"]: topic for topic in rec["topics"]}
+    require(len(topics) == len(rec["topics"]), "duplicate topic path")
+
+    for path, topic in topics.items():
+        require(path.startswith("/") and not path.startswith("/mviz/"),
+                f"{path} uses the reserved namespace")
+        for key in ("name", "type", "units", "frame", "t_start", "t_end",
+                    "const", "interp", "max_points", "series"):
+            require(key in topic, f"{path} missing TopicInfo field {key}")
+        start, end = float(topic["t_start"]), float(topic["t_end"])
+        require(0.0 <= start <= end <= duration, f"{path} invalid lifetime")
+        series = topic["series"]
+        tg = np.asarray(series["t"], dtype=float)
+        require(tg.ndim == 1 and len(tg) > 0 and np.isfinite(tg).all(),
+                f"{path} invalid sample times")
+        require(np.all(np.diff(tg) > 0), f"{path} sample times not increasing")
+        require(tg[0] >= start - 1e-6 and tg[-1] <= end + 1e-6,
+                f"{path} samples outside declared lifetime")
+        kind = topic["type"]
+        if kind == "quaternion":
+            q = np.asarray(series["q"], dtype=float)
+            require(q.shape == (len(tg), 4) and np.isfinite(q).all(),
+                    f"{path} invalid quaternion series")
+        elif kind in ("ephemeris", "relative_state"):
+            for key in ("position", "velocity"):
+                values = np.asarray(series[key], dtype=float)
+                require(values.shape == (len(tg), 3) and np.isfinite(values).all(),
+                        f"{path} invalid {key}")
             if kind == "ephemeris":
                 values = np.asarray(series["acceleration"], dtype=float)
                 require(values.shape == (len(tg), 3) and np.isfinite(values).all(),
                         f"{path} invalid acceleration")
-            elif kind == "relative_state":
+            else:
                 q = np.asarray(series["orientation"], dtype=float)
                 require(q.shape == (len(tg), 4) and np.isfinite(q).all(),
                         f"{path} invalid orientation")
-                require(np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=2e-6),
-                        f"{path} orientation not normalized")
-                for key, width in (("angular_velocity", 3), ("covariance", 36)):
-                    values = np.asarray(series[key], dtype=float)
-                    require(values.shape == (len(tg), width) and np.isfinite(values).all(),
-                            f"{path} invalid {key}")
-                reference = series["reference_id"]
-                target = series["target_id"]
-                require(reference in parts and target == part_id and reference != target,
-                        f"{path} invalid TF endpoints")
-                require(any(candidate["type"] == "ephemeris"
-                            for candidate in parts[reference]["topics"]),
-                        f"{path} reference {reference} has no absolute ephemeris")
-            elif kind == "matrix":
-                require(len(series["v"]) == len(tg), f"{path} matrix/sample mismatch")
-                for index, matrix in enumerate(series["v"]):
-                    values = np.asarray(matrix, dtype=float)
-                    require(values.ndim == 2 and np.isfinite(values).all(),
-                            f"{path} invalid matrix at sample {index}")
-                    rows, cols = values.shape
-                    require(len(series["row_labels"][index]) == rows and
-                            len(series["column_labels"][index]) == cols,
-                            f"{path} matrix labels do not match shape")
-            elif kind == "text":
-                require(len(series["v"]) == len(tg) and
-                        all(isinstance(value, str) for value in series["v"]),
-                        f"{path} invalid text samples")
+        elif kind == "matrix":
+            require(len(series["v"]) == len(tg), f"{path} matrix/sample mismatch")
+            for i, matrix in enumerate(series["v"]):
+                values = np.asarray(matrix, dtype=float)
+                require(values.ndim == 2 and np.isfinite(values).all(),
+                        f"{path} invalid matrix at sample {i}")
+                require(len(series["row_labels"][i]) == values.shape[0] and
+                        len(series["column_labels"][i]) == values.shape[1],
+                        f"{path} matrix labels do not match shape")
+        elif kind == "text":
+            require(len(series["v"]) == len(tg) and
+                    all(isinstance(v, str) for v in series["v"]),
+                    f"{path} invalid text samples")
+        elif kind == "scalar":
+            values = np.asarray(series["v"], dtype=float)
+            require(values.shape == (len(tg),) and np.isfinite(values).all(),
+                    f"{path} invalid scalar samples")
+        else:
+            raise ValueError(f"invalid demo recording: {path} unknown type {kind!r}")
 
-    def values(part_id, topic_name):
-        topic = next(topic for topic in parts[part_id]["topics"] if topic["name"] == topic_name)
-        return topic, np.asarray(topic["series"]["v"])
+    # Object tree, snapshot, geometry, and connection contracts.
+    for object_id, obj in objects.items():
+        parent = obj.get("parent")
+        require(parent is None or parent in objects, f"{object_id} unknown parent")
+        require(parent != object_id, f"{object_id} is its own parent")
+        samples = obj["samples"]
+        require(samples, f"{object_id} has no snapshots")
+        times = [float(sample["t"]) for sample in samples]
+        require(all(np.isfinite(times)), f"{object_id} non-finite snapshot time")
+        require(all(b > a for a, b in zip(times, times[1:])),
+                f"{object_id} snapshot times not increasing")
+        require(times[0] >= 0.0 and times[-1] <= duration,
+                f"{object_id} snapshot outside recording")
+        positioned = [sample for sample in samples if sample.get("position") is not None]
+        abstract = not positioned
+        for sample in samples:
+            require(sample.get("state", 0) in (0, 1), f"{object_id} invalid state")
+            geometry = sample.get("geometry")
+            if geometry is not None:
+                require(not abstract, f"{object_id} abstract object has geometry")
+                require(geometry.get("type") in ("cube", "sphere", "cylinder", "mesh"),
+                        f"{object_id} unsupported geometry")
+                require(len(geometry.get("scale", ())) == 3 and
+                        len(geometry.get("color", ())) == 4,
+                        f"{object_id} invalid marker scale/color")
+        if abstract:
+            require(object_id in ("telecom_net", "electrical_grid"),
+                    f"{object_id} unexpectedly abstract")
+        else:
+            require(object_id not in ("telecom_net", "electrical_grid"),
+                    f"{object_id} must be abstract")
+            kinds = {sample["position"]["type"] for sample in positioned}
+            require(len(kinds) == 1, f"{object_id} position kind changed")
+            expected_kind = "relative" if object_id in ("electronics_bay", "antenna") else "ephemeris"
+            require(kinds == {expected_kind}, f"{object_id} wrong position kind")
+            for sample in positioned:
+                pos = sample["position"]
+                if expected_kind == "ephemeris":
+                    require(pos.get("frame") == 1 and pos.get("time_system") == 0 and
+                            pos.get("center_body") == "EARTH" and
+                            pos.get("frame_id") == "ecef" and
+                            pos.get("object_id") == object_id,
+                            f"{object_id} invalid ephemeris metadata")
+                    require(len(pos["position"]) == 3 and len(pos["velocity"]) == 3,
+                            f"{object_id} invalid ephemeris vectors")
+                else:
+                    require(pos.get("reference_id") == "vehicle" and
+                            pos.get("target_id") == object_id and
+                            pos.get("frame_type") == 1,
+                            f"{object_id} invalid relative metadata")
+                    require(len(pos["position"]) == 3 and len(pos["orientation"]) == 4,
+                            f"{object_id} invalid relative vectors")
+        conn = obj["connections"]
+        require(len(conn["t"]) == len(conn["topics"]) and conn["t"],
+                f"{object_id} invalid connections")
+        for paths in conn["topics"]:
+            require(len(paths) == len(set(paths)), f"{object_id} duplicate connection")
+            for path in paths:
+                require(path in topics, f"{object_id} connects unknown topic {path}")
+                require(not path.startswith("/mviz/"), f"{object_id} reserved connection")
 
-    illumination, illum = values("earth", "sun/illumination")
+    # Parent cycles are rejected before writing, rather than reported later by
+    # the reader as parse errors.
+    for object_id in objects:
+        seen = set()
+        cur = object_id
+        while objects[cur].get("parent") is not None:
+            cur = objects[cur]["parent"]
+            require(cur not in seen, f"{object_id} parent cycle")
+            seen.add(cur)
+
+    # Required shared-topic membership (one physical topic, many objects).
+    def connected(object_id, path):
+        return any(path in paths for paths in objects[object_id]["connections"]["topics"])
+
+    for object_id in ("vehicle", "boat", "control_center", "satellite", "telecom_net"):
+        require(connected(object_id, "/telecom/link_quality"),
+                f"{object_id} missing shared link_quality")
+    for object_id in ("vehicle", "electronics_bay", "electrical_grid"):
+        require(connected(object_id, "/electrical/battery_voltage"),
+                f"{object_id} missing shared battery_voltage")
+    for object_id in ("booster", "fairing_a", "fairing_b", "kick_stage", "satellite"):
+        require(connected(object_id, f"/tf/{object_id}"), f"{object_id} missing TF edge")
+    for object_id in ("electronics_bay", "antenna"):
+        require(not connected(object_id, f"/tf/{object_id}"),
+                f"{object_id} must use intrinsic relative position")
+
+    # Exact legacy special cases, now at their new paths.
+    illumination = topics["/environment/sun/illumination"]
     require(illumination["interp"] == "step" and
-            list(illumination["series"]["t"]) == [0.0, 3667.5] and
-            illum.tolist() == [0.0, 1.0],
-            "sun/illumination must transition night -> day at T+3667.5")
-    _wind_topic, wind = values("earth", "wind/speed")
-    require(float(wind.min()) > 0.0, "wind speed must be positive")
-    _rpm_topic, rpm = values("boat", "shaft/rpm")
-    require(float(rpm.min()) > 0.0 and len(np.unique(rpm)) > 2,
-            "boat RPM must remain a varying numeric channel")
-    status, status_values = values("electronics_bay", "status")
-    require(len(status_values) == 6 and status["max_points"] == 4 and
-            len(status_values) > status["max_points"],
-            "status must demonstrate raw-versus-decimated inspection")
-    for part_id, expected in (("electronics_bay", [0.0, 0.0, 6.0]),
+            illumination["series"]["t"] == [0.0, 3667.5] and
+            illumination["series"]["v"] == [0.0, 1.0],
+            "sun/illumination changed")
+    require(min(topics["/environment/wind/speed"]["series"]["v"]) > 0,
+            "wind speed must remain positive")
+    rpm = topics["/status/boat/shaft_rpm"]["series"]["v"]
+    require(min(rpm) > 0 and len(set(rpm)) > 2, "boat RPM must remain varying")
+    status = topics["/status/electronics_bay/status"]
+    require(len(status["series"]["v"]) == 6 and status["max_points"] == 4,
+            "bay status decimation demonstration changed")
+    for path in ("/aero/vehicle/Cd", "/aero/vehicle/Cm"):
+        require(topics[path]["type"] == "matrix" and topics[path]["const"] and
+                topics[path]["frame"] == "body", f"{path} matrix metadata changed")
+    for object_id, offset in (("electronics_bay", [0.0, 0.0, 6.0]),
                               ("antenna", [0.0, 0.0, 7.5])):
-        edge = next(topic for topic in parts[part_id]["topics"]
-                    if topic["type"] == "relative_state")
-        require(edge["series"]["reference_id"] == "vehicle" and
-                np.allclose(np.asarray(edge["series"]["position"], dtype=float),
-                            np.asarray(expected), atol=2e-6, rtol=0),
-                f"{part_id} must keep its fixed vehicle-body offset for every sample")
-    for name in ("aero/Cd", "aero/Cm"):
-        matrix = next(topic for topic in parts["vehicle"]["topics"] if topic["name"] == name)
-        require(matrix["type"] == "matrix" and matrix.get("const") and
-                matrix.get("frame") == "body", f"{name} must be a body-frame matrix constant")
+        for sample in objects[object_id]["samples"]:
+            require(np.allclose(sample["position"]["position"], offset, atol=2e-6, rtol=0),
+                    f"{object_id} fixed offset changed")
+
+    # Deactivation snapshots are exact and final.  The kick-stage boundary is
+    # the documented adaptation for its missing legacy died value.
+    for object_id in ("booster", "fairing_a", "fairing_b", "kick_stage"):
+        require(objects[object_id]["samples"][-1]["state"] == 1,
+                f"{object_id} missing deactivation")
+    require(objects["booster"]["samples"][-1]["t"] == 481.0,
+            "booster death time changed")
+    require(objects["fairing_a"]["samples"][-1]["t"] == 431.5 and
+            objects["fairing_b"]["samples"][-1]["t"] == 431.5,
+            "fairing death time changed")
+    require(objects["kick_stage"]["samples"][-1]["t"] == KICK_STAGE_DEACTIVATION,
+            "kick-stage deactivation changed")
+
     for event in rec["events"]:
         require(0.0 <= float(event["t"]) <= duration, f"event {event['name']} outside recording")
     for segment in rec["segments"]:
@@ -1186,37 +1648,15 @@ def main() -> None:
     rec = build_demo_recording()
     validate_demo_recording(rec)
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    # Emit the validated recording through the atomic append-style builder.
-    with Rosbag(OUT, epoch=rec["epoch"]) as bag:
-        # latched catalog (rostopic pub -l style)
-        bag.append(META_TOPIC, 0.0, latching=True,
-                   msg_type="missionviz_msgs/RecordingMeta", fields=meta_fields(rec))
-        # one Event message per event (optional location as a position message)
-        for ev in rec["events"]:
-            bag.append(EVENTS_TOPIC, float(ev["t"]), msg_type="missionviz_msgs/Event",
-                       fields=event_fields(ev))
-        # series topics: /mviz/<part>/<topic>, appended per part as computed
-        for part in rec["parts"]:
-            for topic in part["topics"]:
-                s = topic["series"]
-                series = {k: v for k, v in s.items() if k != "t"}
-                path = topic_path(part["id"], topic["name"])
-                ros_type = ROS_TYPE_FOR_KIND[topic["type"]]
-                if topic["type"] in ("ephemeris", "relative_state"):
-                    # Schema-v2 types carry Header.frame_id and the numeric
-                    # frame/frame_type enum as series columns; scalar metadata
-                    # is broadcast by append_series. The legacy header-frame
-                    # keyword is NOT passed here — for ephemeris the series
-                    # `frame` key binds to that keyword through **series
-                    # (same routing as missionviz_msgs.bagio.write_bag).
-                    series.setdefault("frame_id", topic.get("frame", ""))
-                    bag.append_series(path, ros_type, t=s["t"], **series)
-                else:
-                    bag.append_series(path, ros_type, frame=topic.get("frame", ""),
-                                      t=s["t"], **series)
-    print(f"wrote {OUT} ({OUT.stat().st_size/1024/1024:.1f} MB, {len(rec['parts'])} parts, "
-          f"{sum(len(p['topics']) for p in rec['parts'])} topics, {len(rec['events'])} events, "
-          f"{len(rec['segments'])} segments, {bag.n_messages} ROS messages including meta/events)")
+    write_bag(OUT, rec)
+    n_messages = (1 + len(rec["events"])
+                  + sum(len(obj["samples"]) for obj in rec["objects"])
+                  + sum(len(obj["connections"]["t"]) for obj in rec["objects"])
+                  + sum(len(topic["series"]["t"]) for topic in rec["topics"]))
+    print(f"wrote {OUT} ({OUT.stat().st_size / 1024 / 1024:.1f} MB, "
+          f"{len(rec['objects'])} objects, {len(rec['topics'])} topics, "
+          f"{len(rec['events'])} events, {len(rec['segments'])} segments, "
+          f"{n_messages} ROS messages including meta/events/objects/connections)")
 
 
 if __name__ == "__main__":
