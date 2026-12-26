@@ -16,29 +16,47 @@ several objects).
 ## Layout
 
 ```text
-├── missionviz_msgs/            # the schema + writer package (importable as `missionviz_msgs`)
-│   ├── msg/*.msg               # ── message definitions ──  RecordingMeta, Segment, Event,
-│   ├── types.py                #   TopicInfo, EphemerisSample, RelativeState, Object, TopicList
-│   ├── matrix.py               #   rosbags TypeStore registration + matrix adapter (shared
-│   ├── package.xml             #   by readers and writers)
-│   ├── rosbag.py               # ── rosbag generation code ──  append-style Rosbag builder
-│   └── bagio.py               #   schema constants/topic helpers + write_bag() dict writer
+├── missionviz/                 # ── the user-facing generation module ──
+│   ├── model.py                #   data classes: Recording, MissionObject, DataTopic,
+│   │                           #   Event, Segment + Position/Geometry hierarchies
+│   ├── rules.py                #   the Rule hierarchy policing the schema 3.0 rules
+│   ├── orchestrator.py         #   Orchestrator base + MissionVizOrchestrator
+│   │                           #   (fail fast: validate -> translate)
+│   └── translator/             # ── the rosbag-writing code ──
+│       ├── base.py             #   Translator abstract base
+│       ├── ros1.py             #   Ros1BagTranslator (recording dict -> .bag)
+│       ├── rosbag.py           #   append-style Rosbag builder
+│       └── bagio.py            #   write_bag() dict writer + field builders
+├── missionviz_msgs/            # ── the message definitions package ──
+│   ├── msg/*.msg               #   RecordingMeta, Segment, Event, TopicInfo,
+│   ├── types.py                #   EphemerisSample, RelativeState, Object, TopicList
+│   ├── matrix.py               #   rosbags TypeStore registration + matrix adapter
+│   ├── package.xml             #   (shared by readers and writers)
+│   └── bagio.py                #   shared schema constants + topic-path helpers
 ├── cases/
 │   └── launch/                 # ── example recording cases ──
 │       ├── make_bag.py                     #   entry point: regenerate the demo recording
 │       ├── write_demo_bag.py               #   the invented multipart launch scenario
+│       ├── small_launch_example.ipynb      #   notebook: build a small bag with missionviz
 │       ├── invented-ascent-multipart.bag   #   the committed demo recording (app default)
-│       └── requirements.txt                #   generator dependencies (rosbags, lz4, numpy)
+│       └── small-launch-example.bag        #   the notebook's output recording
+├── requirements.txt            # generator dependencies (rosbags, lz4, numpy)
 └── README.md
 ```
 
-`missionviz_msgs` is one importable package organized by role: the **message
-definitions** side (`msg/`, `types.py`, `matrix.py`, `package.xml`, plus the
-shared schema constants and topic-path helpers in `bagio.py`) is what a
-*reader* needs to decode a recording; the **generation** side (`rosbag.py`,
-the `write_bag()` writer in `bagio.py`) is what a *producer* uses to write one.
-The MissionViz app consumes the definitions side from this repository (as its
-`generator/` submodule) to read bags.
+Two packages, two roles:
+
+- **`missionviz_msgs`** is the **definitions** side — what a *reader* needs to
+  decode a recording (`msg/`, `types.py`, `matrix.py`, plus the shared schema
+  constants and topic-path helpers in `bagio.py`). The MissionViz app consumes
+  this side from this repository (as its `generator/` submodule) to read bags.
+- **`missionviz`** is the **generation** side — the user-facing module for
+  creating recordings. You define the data with its model classes, call
+  `Recording.generate()`, the **orchestrator** polices the schema rules (fail
+  fast — one error listing all violations, nothing written), and the
+  **translator** (`missionviz/translator/`, holding the Rosbag builder and the
+  `write_bag()` dict writer) provides the file. See `cases/launch/small_launch_example.ipynb`
+  for a step-by-step example.
 
 ## The `launch` case
 
@@ -105,7 +123,7 @@ workflow for an atomically replaced active bag.
 ### From a standalone checkout
 
 ```bash
-python -m pip install -r cases/launch/requirements.txt
+python -m pip install -r requirements.txt
 MVIZ_BAG_OUT="$PWD/out/demo.bag" python cases/launch/make_bag.py
 ```
 

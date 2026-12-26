@@ -1,9 +1,10 @@
 """Append-style ROS1 .bag builder (rosbag1, lz4) — the "producer" API.
 
-GENERATION SIDE of the missionviz_msgs package (rosbag generation code);
-the message definitions live in msg/ + types.py + matrix.py.
+Part of the missionviz module's translator/ subfolder (the rosbag-writing
+code); the message definitions it serializes live in missionviz_msgs
+(msg/ + types.py + matrix.py).
 
-    from missionviz_msgs import Rosbag
+    from missionviz.translator import Rosbag
 
     with Rosbag("out.bag", epoch="2026-01-01T00:00:00Z") as bag:
         bag.append("/mviz/meta", t=0.0, latching=True,
@@ -35,8 +36,8 @@ import numpy as np
 from rosbags.rosbag1 import Writer
 from rosbags.typesys.base import Nodetype
 
-from .types import get_typestore, cdr, ros1, epoch_to_ns
-from .matrix import MATRIX_ROS_TYPE, matrix_fields
+from missionviz_msgs.types import get_typestore, cdr, ros1, epoch_to_ns
+from missionviz_msgs.matrix import MATRIX_ROS_TYPE, matrix_fields
 
 __all__ = ["Rosbag", "build_msg"]
 

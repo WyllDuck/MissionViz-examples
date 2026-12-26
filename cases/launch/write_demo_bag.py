@@ -17,7 +17,7 @@ may be connected to several objects.
 
 The internal _build_legacy_demo_recording() function is deliberately retained
 as the mathematical/data source. build_demo_recording() converts that source
-to the recording dict accepted by missionviz_msgs.bagio.write_bag(), and main()
+to the recording dict accepted by missionviz.translator.write_bag(), and main()
 publishes the resulting ROS1/lz4 bag atomically. Position snapshots are
 resampled to a deterministic 1 Hz grid. Original high-rate ephemeris series
 are retained as /ephemeris/<object> data topics for lossless compatibility;
@@ -57,7 +57,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from missionviz_msgs.bagio import write_bag
+from missionviz.translator import write_bag
 
 DT = 0.5          # s
 T = 6000.0        # s, recording duration (ascent ~520 s + ~1.1 orbits after SECO)
